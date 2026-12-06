@@ -1,0 +1,57 @@
+name: Build
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  module:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: linux64, suffix: linux64 }
+          - { os: ubuntu-22.04, target: linux32, suffix: linux }
+          - { os: windows-latest, target: win64, suffix: win64, arch: x64 }
+          - { os: windows-latest, target: win32, suffix: win32, arch: x86 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1.13.0
+        with:
+          arch: ${{ matrix.arch }}
+      - if: matrix.target == 'linux32'
+        run: sudo apt-get update && sudo apt-get install -y g++-multilib
+      - run: cmake --preset ${{ matrix.target }}
+      - run: cmake --build --preset ${{ matrix.target }} --parallel
+      - name: Verify server and client module files exist
+        shell: bash
+        run: |
+          test -f build/${{ matrix.target }}/gmsv_wasm_${{ matrix.suffix }}.dll
+          test -f build/${{ matrix.target }}/gmcl_wasm_${{ matrix.suffix }}.dll
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            build/${{ matrix.target }}/gmsv_wasm_${{ matrix.suffix }}.dll
+            build/${{ matrix.target }}/gmcl_wasm_${{ matrix.suffix }}.dll
+          if-no-files-found: error
+  release:
+    if: github.event_name != 'pull_request'
+    needs: module
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v3.0.5
+        with:
+          tag_name: build-${{ github.sha }}
+          target_commitish: ${{ github.sha }}
+          files: dist/*
