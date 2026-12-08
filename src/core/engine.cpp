@@ -63,7 +63,9 @@ Signature signature_of(wasm_func_type_t type) {
     return signature;
 }
 
-bool is_number(Kind kind) { return kind <= Kind::f64; }
+bool is_number(Kind kind) {
+    return kind <= Kind::f64;
+}
 
 double as_double(const Value &value) {
     switch (value.kind) {
@@ -161,7 +163,7 @@ class InstanceImpl;
 
 // Fires `wasm_runtime_terminate` for calls that outlive their deadline.
 class Watchdog {
-  public:
+public:
     using Clock = std::chrono::steady_clock;
 
     uint64_t arm(InstanceImpl *instance, Clock::time_point deadline) {
@@ -194,7 +196,7 @@ class Watchdog {
 
     ~Watchdog() { stop(); }
 
-  private:
+private:
     struct Entry {
         Clock::time_point deadline;
         InstanceImpl *instance;
@@ -227,7 +229,7 @@ struct ImportSlot {
 };
 
 class InstanceImpl final : public Instance {
-  public:
+public:
     ~InstanceImpl() override {
         if (env_)
             wasm_runtime_destroy_exec_env(env_);
@@ -237,7 +239,8 @@ class InstanceImpl final : public Instance {
             wasm_runtime_unload(module_);
     }
 
-    bool open(std::string bytes, const Resolver &resolver, const Options &options, std::string &error);
+    bool open(std::string bytes, const Resolver &resolver, const Options &options,
+              std::string &error);
 
     const std::vector<Export> &exports() const override { return exports_; }
     const std::vector<Import> &imports() const override { return imports_; }
@@ -249,8 +252,8 @@ class InstanceImpl final : public Instance {
         return -1;
     }
 
-    bool call(int index, const std::vector<Value> &args, std::vector<Value> &results, Duration deadline,
-              std::string &error) override;
+    bool call(int index, const std::vector<Value> &args, std::vector<Value> &results,
+              Duration deadline, std::string &error) override;
 
     bool read(std::string_view memory, uint64_t offset, uint64_t length, std::string &out,
               std::string &error) override {
@@ -261,7 +264,8 @@ class InstanceImpl final : public Instance {
         return true;
     }
 
-    bool write(std::string_view memory, uint64_t offset, std::string_view data, std::string &error) override {
+    bool write(std::string_view memory, uint64_t offset, std::string_view data,
+               std::string &error) override {
         char *base = span(memory, offset, data.size(), error);
         if (!base)
             return false;
@@ -278,7 +282,8 @@ class InstanceImpl final : public Instance {
         return true;
     }
 
-    bool grow(std::string_view memory, uint32_t pages, uint64_t &previous, std::string &error) override {
+    bool grow(std::string_view memory, uint32_t pages, uint64_t &previous,
+              std::string &error) override {
         auto handle = find_memory(memory, error);
         if (!handle)
             return false;
@@ -295,7 +300,9 @@ class InstanceImpl final : public Instance {
         if (!find_global(name, global, error))
             return false;
         value.kind = to_kind(global.kind);
-        std::memcpy(&value.of, global.global_data, global.kind == WASM_I64 || global.kind == WASM_F64 ? 8 : 4);
+        std::memcpy(&value.of,
+                    global.global_data,
+                    global.kind == WASM_I64 || global.kind == WASM_F64 ? 8 : 4);
         return true;
     }
 
@@ -308,7 +315,9 @@ class InstanceImpl final : public Instance {
             return false;
         }
         const Value converted = convert(value, to_kind(global.kind));
-        std::memcpy(global.global_data, &converted.of, global.kind == WASM_I64 || global.kind == WASM_F64 ? 8 : 4);
+        std::memcpy(global.global_data,
+                    &converted.of,
+                    global.kind == WASM_I64 || global.kind == WASM_F64 ? 8 : 4);
         return true;
     }
 
@@ -325,12 +334,14 @@ class InstanceImpl final : public Instance {
         wasm_runtime_terminate(inst_);
     }
 
-  private:
+private:
     wasm_memory_inst_t find_memory(std::string_view name, std::string &error) {
         const std::string key = name.empty() ? first_memory_ : std::string(name);
-        wasm_memory_inst_t memory = key.empty() ? nullptr : wasm_runtime_lookup_memory(inst_, key.c_str());
+        wasm_memory_inst_t memory =
+            key.empty() ? nullptr : wasm_runtime_lookup_memory(inst_, key.c_str());
         if (!memory)
-            error = name.empty() ? "module exports no memory" : "unknown exported memory '" + key + "'";
+            error =
+                name.empty() ? "module exports no memory" : "unknown exported memory '" + key + "'";
         return memory;
     }
 
@@ -338,7 +349,8 @@ class InstanceImpl final : public Instance {
         auto memory = find_memory(name, error);
         if (!memory)
             return nullptr;
-        const uint64_t size = wasm_memory_get_cur_page_count(memory) * wasm_memory_get_bytes_per_page(memory);
+        const uint64_t size =
+            wasm_memory_get_cur_page_count(memory) * wasm_memory_get_bytes_per_page(memory);
         if (offset > size || length > size - offset) {
             error = "memory access out of bounds";
             return nullptr;
@@ -430,21 +442,28 @@ void call_import(wasm_exec_env_t env, uint64_t *slots) {
 // ---------------------------------------------------------------------------------------------
 // WASI preview 1 shim: no preopened directories, no args / environment.
 
-constexpr uint32_t WASI_ESUCCESS = 0, WASI_EBADF = 8, WASI_EFAULT = 21, WASI_EINVAL = 28, WASI_ENOSYS = 52;
+constexpr uint32_t WASI_ESUCCESS = 0, WASI_EBADF = 8, WASI_EFAULT = 21, WASI_EINVAL = 28,
+                   WASI_ENOSYS = 52;
 
-template <typename T> T *guest(wasm_exec_env_t env, uint64_t offset, uint64_t count = 1) {
+template <typename T>
+T *guest(wasm_exec_env_t env, uint64_t offset, uint64_t count = 1) {
     auto inst = wasm_runtime_get_module_inst(env);
     if (!wasm_runtime_validate_app_addr(inst, offset, sizeof(T) * count))
         return nullptr;
     return static_cast<T *>(wasm_runtime_addr_app_to_native(inst, offset));
 }
 
-uint32_t arg32(const uint64_t *slots, int i) { return static_cast<uint32_t>(slots[i]); }
+uint32_t arg32(const uint64_t *slots, int i) {
+    return static_cast<uint32_t>(slots[i]);
+}
 
-void wasi_return(uint64_t *slots, uint32_t errno_value) { slots[0] = errno_value; }
+void wasi_return(uint64_t *slots, uint32_t errno_value) {
+    slots[0] = errno_value;
+}
 
 void wasi_fd_write(wasm_exec_env_t env, uint64_t *slots, ImportSlot &slot) {
-    const uint32_t fd = arg32(slots, 0), iovs = arg32(slots, 1), count = arg32(slots, 2), written = arg32(slots, 3);
+    const uint32_t fd = arg32(slots, 0), iovs = arg32(slots, 1), count = arg32(slots, 2),
+                   written = arg32(slots, 3);
     if (fd != 1 && fd != 2)
         return wasi_return(slots, WASI_EBADF);
     auto vectors = guest<uint32_t>(env, iovs, uint64_t(count) * 2);
@@ -523,13 +542,20 @@ void wasi_random_get(wasm_exec_env_t env, uint64_t *slots, ImportSlot &) {
 }
 
 void wasi_proc_exit(wasm_exec_env_t env, uint64_t *slots, ImportSlot &) {
-    const std::string message = "exit(" + std::to_string(static_cast<int32_t>(arg32(slots, 0))) + ")";
+    const std::string message =
+        "exit(" + std::to_string(static_cast<int32_t>(arg32(slots, 0))) + ")";
     wasm_runtime_set_exception(wasm_runtime_get_module_inst(env), message.c_str());
 }
 
-void wasi_success(wasm_exec_env_t, uint64_t *slots, ImportSlot &) { wasi_return(slots, WASI_ESUCCESS); }
-void wasi_badf(wasm_exec_env_t, uint64_t *slots, ImportSlot &) { wasi_return(slots, WASI_EBADF); }
-void wasi_nosys(wasm_exec_env_t, uint64_t *slots, ImportSlot &) { wasi_return(slots, WASI_ENOSYS); }
+void wasi_success(wasm_exec_env_t, uint64_t *slots, ImportSlot &) {
+    wasi_return(slots, WASI_ESUCCESS);
+}
+void wasi_badf(wasm_exec_env_t, uint64_t *slots, ImportSlot &) {
+    wasi_return(slots, WASI_EBADF);
+}
+void wasi_nosys(wasm_exec_env_t, uint64_t *slots, ImportSlot &) {
+    wasi_return(slots, WASI_ENOSYS);
+}
 
 RawHandler wasi_handler(const std::string &name) {
     static const std::map<std::string, RawHandler> handlers {
@@ -554,7 +580,8 @@ RawHandler wasi_handler(const std::string &name) {
     return it == handlers.end() ? wasi_nosys : it->second;
 }
 
-bool InstanceImpl::open(std::string bytes, const Resolver &resolver, const Options &options, std::string &error) {
+bool InstanceImpl::open(std::string bytes, const Resolver &resolver, const Options &options,
+                        std::string &error) {
     options_ = options;
     if (!runtime().ready) {
         error = "WAMR initialization failed";
@@ -563,8 +590,15 @@ bool InstanceImpl::open(std::string bytes, const Resolver &resolver, const Optio
     bytes_ = std::move(bytes);
     const bool is_wasm = bytes_.size() >= 4 && bytes_.compare(0, 4, "\0asm", 4) == 0;
     const bool is_aot = bytes_.size() >= 4 && bytes_.compare(0, 4, "\0aot", 4) == 0;
+
+    if (is_aot && GM_WASM_AOT == 0) {
+        error = "AOT modules are not supported by this build";
+        return false;
+    }
+
     if (bytes_.size() > UINT32_MAX || !(is_wasm || (is_aot && options_.allow_aot))) {
-        error = is_aot ? "AOT modules are native code and must be allowed explicitly (trusted sources only)"
+        error = is_aot ? "AOT modules are native code and must be allowed explicitly (trusted "
+                         "sources only)"
                        : "invalid Wasm binary";
         return false;
     }
@@ -572,8 +606,13 @@ bool InstanceImpl::open(std::string bytes, const Resolver &resolver, const Optio
     char message[512] {};
     LoadArgs settings {};
     settings.no_resolve = true;
-    module_ = wasm_runtime_load_ex(reinterpret_cast<uint8_t *>(bytes_.data()), static_cast<uint32_t>(bytes_.size()),
-                                   &settings, message, sizeof(message));
+
+    module_ = wasm_runtime_load_ex(reinterpret_cast<uint8_t *>(bytes_.data()),
+                                   static_cast<uint32_t>(bytes_.size()),
+                                   &settings,
+                                   message,
+                                   sizeof(message));
+
     if (!module_) {
         error = message;
         return false;
@@ -586,19 +625,24 @@ bool InstanceImpl::open(std::string bytes, const Resolver &resolver, const Optio
         wasm_runtime_get_import_type(module_, i, &entry);
         const std::string module_name = entry.module_name, name = entry.name;
         if (entry.kind != WASM_IMPORT_EXPORT_KIND_FUNC) {
-            error = "import " + module_name + "." + name + " is not a function (only function imports are supported)";
+            error = "import " + module_name + "." + name +
+                    " is not a function (only function imports are supported)";
             return false;
         }
+
         Import import {module_name, name, signature_of(entry.u.func_type)};
         auto &slot = slots_.emplace_back();
+
         slot.signature = import.signature;
         slot.options = &options_;
         slot.module = module_name;
         slot.name = name;
+
         if (slot.signature.results.size() > 1) {
             error = "multi-value host import " + module_name + "." + name + " is not supported";
             return false;
         }
+
         if (resolver)
             slot.host = resolver(import, imports_.size());
         if (!slot.host) {
@@ -609,25 +653,35 @@ bool InstanceImpl::open(std::string bytes, const Resolver &resolver, const Optio
                 return false;
             }
         }
+
         imports_.push_back(std::move(import));
-        symbols[module_name].push_back({slot.name.c_str(), reinterpret_cast<void *>(call_import), nullptr, &slot});
+
+        symbols[module_name].push_back(
+            {slot.name.c_str(), reinterpret_cast<void *>(call_import), nullptr, &slot});
     }
 
     {
         std::lock_guard lock(link_mutex());
+
         bool registered = true;
+
         for (auto &[group, entries] : symbols)
-            registered &=
-                wasm_runtime_register_natives_raw(group.c_str(), entries.data(), static_cast<uint32_t>(entries.size()));
+            registered &= wasm_runtime_register_natives_raw(
+                group.c_str(), entries.data(), static_cast<uint32_t>(entries.size()));
+
         if (registered && wasm_runtime_resolve_symbols(module_))
-            inst_ = wasm_runtime_instantiate(module_, options_.stack_size, options_.heap_size, message, sizeof(message));
+            inst_ = wasm_runtime_instantiate(
+                module_, options_.stack_size, options_.heap_size, message, sizeof(message));
+
         for (auto &[group, entries] : symbols)
             wasm_runtime_unregister_natives(group.c_str(), entries.data());
     }
+
     if (!inst_) {
         error = *message ? message : "failed to link Wasm imports";
         return false;
     }
+
     env_ = wasm_runtime_create_exec_env(inst_, options_.stack_size);
     if (!env_) {
         error = "failed to allocate the Wasm stack";
@@ -635,52 +689,68 @@ bool InstanceImpl::open(std::string bytes, const Resolver &resolver, const Optio
     }
 
     const int32_t export_count = wasm_runtime_get_export_count(module_);
+
     for (int32_t i = 0; i < export_count; ++i) {
         wasm_export_t entry {};
+
         wasm_runtime_get_export_type(module_, i, &entry);
         Export item;
+
         item.name = entry.name;
         item.type = entry.kind == WASM_IMPORT_EXPORT_KIND_FUNC     ? Export::Type::function
                     : entry.kind == WASM_IMPORT_EXPORT_KIND_TABLE  ? Export::Type::table
                     : entry.kind == WASM_IMPORT_EXPORT_KIND_MEMORY ? Export::Type::memory
                                                                    : Export::Type::global;
+
         wasm_function_inst_t function {};
+
         if (item.type == Export::Type::function) {
             item.signature = signature_of(entry.u.func_type);
             function = wasm_runtime_lookup_function(inst_, entry.name);
         } else if (item.type == Export::Type::memory && first_memory_.empty())
             first_memory_ = item.name;
+
         exports_.push_back(std::move(item));
         functions_.push_back(function);
     }
+
     return true;
 }
 
-bool InstanceImpl::call(int index, const std::vector<Value> &args, std::vector<Value> &results, Duration deadline,
-                        std::string &error) {
+bool InstanceImpl::call(int index, const std::vector<Value> &args, std::vector<Value> &results,
+                        Duration deadline, std::string &error) {
     results.clear();
+
     if (index < 0 || static_cast<size_t>(index) >= functions_.size() || !functions_[index]) {
         error = "export is not a function";
         return false;
     }
+
     if (killed_) {
         error = "terminated";
         return false;
     }
+
     const Signature &signature = exports_[index].signature;
     if (args.size() != signature.params.size()) {
-        error = "'" + exports_[index].name + "' expects " + std::to_string(signature.params.size()) +
-                " arguments, got " + std::to_string(args.size());
+        error = "'" + exports_[index].name + "' expects " +
+                std::to_string(signature.params.size()) + " arguments, got " +
+                std::to_string(args.size());
         return false;
     }
+
     std::vector<wasm_val_t> in, out(signature.results.size());
+
     for (size_t i = 0; i < args.size(); ++i) {
         if (!is_number(signature.params[i])) {
-            error = "parameter type " + std::string(kind_name(signature.params[i])) + " cannot be passed from Lua";
+            error = "parameter type " + std::string(kind_name(signature.params[i])) +
+                    " cannot be passed from Lua";
             return false;
         }
+
         in.push_back(to_wasm(convert(args[i], signature.params[i])));
     }
+
     for (Kind kind : signature.results)
         if (!is_number(kind)) {
             error = "result type " + std::string(kind_name(kind)) + " cannot be returned to Lua";
@@ -689,14 +759,21 @@ bool InstanceImpl::call(int index, const std::vector<Value> &args, std::vector<V
 
     wasm_runtime_clear_exception(inst_);
     deadline_hit_ = false;
+
     if (killed_) // terminate() raced the clear above
         wasm_runtime_terminate(inst_);
 
     uint64_t token = 0;
     if (deadline.count() > 0)
         token = watchdog().arm(this, Watchdog::Clock::now() + deadline);
-    const bool ok = wasm_runtime_call_wasm_a(env_, functions_[index], static_cast<uint32_t>(out.size()), out.data(),
-                                             static_cast<uint32_t>(in.size()), in.data());
+
+    const bool ok = wasm_runtime_call_wasm_a(env_,
+                                             functions_[index],
+                                             static_cast<uint32_t>(out.size()),
+                                             out.data(),
+                                             static_cast<uint32_t>(in.size()),
+                                             in.data());
+
     if (token)
         watchdog().disarm(token);
 
@@ -707,13 +784,16 @@ bool InstanceImpl::call(int index, const std::vector<Value> &args, std::vector<V
             error = "terminated";
         else
             error = clean_exception(wasm_runtime_get_exception(inst_));
+
         wasm_runtime_clear_exception(inst_);
         return false;
     }
+
     // A deadline that fired after the guest returned must not poison the next call.
     wasm_runtime_clear_exception(inst_);
     for (const auto &v : out)
         results.push_back(from_wasm(v));
+
     return true;
 }
 
@@ -722,6 +802,7 @@ bool InstanceImpl::call(int index, const std::vector<Value> &args, std::vector<V
 Value convert(const Value &value, Kind kind) {
     if (value.kind == kind)
         return value;
+
     switch (kind) {
     case Kind::i32: {
         if (value.kind == Kind::i64)
@@ -752,11 +833,12 @@ Value convert(const Value &value, Kind kind) {
     }
 }
 
-std::unique_ptr<Instance> Instance::load(std::string bytes, const Resolver &resolver, const Options &options,
-                                         std::string &error) {
+std::unique_ptr<Instance> Instance::load(std::string bytes, const Resolver &resolver,
+                                         const Options &options, std::string &error) {
     auto instance = std::make_unique<InstanceImpl>();
     if (!instance->open(std::move(bytes), resolver, options, error))
         return nullptr;
+
     return instance;
 }
 
@@ -770,6 +852,8 @@ Features features() {
     return result;
 }
 
-void shutdown() { watchdog().stop(); }
+void shutdown() {
+    watchdog().stop();
+}
 
 } // namespace gmwasm

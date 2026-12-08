@@ -9,4 +9,6 @@
     i32.const 5 f64.const -0.5)
   (func (export "echo64") (param i64) (result i64) local.get 0)
   (func (export "echof") (param f64) (result f64) local.get 0)
-  (func (export "trap") unreachable))
+  (func (export "trap") unreachable)
+  (func (export "load8") (param i32) (result i32)
+    local.get 0 i32.load8_u))

@@ -8,8 +8,18 @@ set(WAMR_ROOT_DIR "${wamr_SOURCE_DIR}")
 set(WAMR_BUILD_INTERP 1)
 set(WAMR_BUILD_FAST_INTERP 1)
 
-# Trusted `.aot` modules (wamrc output) run at near-native speed on every target, i386 included.
-set(WAMR_BUILD_AOT 1)
+# Trusted `.aot` modules (wamrc output), disabled by default (GM_WASM_AOT):
+# - stock wamrc only emits the terminate checks for modules with shared memory, so deadlines and
+#   `close` cannot stop AOT code (aot_emit_control.c, check_suspend_flags);
+# - `.aot` files are unverifiable native code (bounds checks are a compile-time choice).
+# Not on Windows: WAMR's AOT symbol table takes the addresses of CRT math functions in a static
+# initializer, which MSVC rejects in C with the DLL runtime (/MD, `__declspec(dllimport)`): C2099.
+if(GM_WASM_AOT AND NOT WIN32)
+    set(WAMR_BUILD_AOT 1)
+else()
+    set(WAMR_BUILD_AOT 0)
+endif()
+
 set(WAMR_BUILD_BULK_MEMORY 1)
 set(WAMR_BUILD_REF_TYPES 1)
 set(WAMR_BUILD_TAIL_CALL 1)

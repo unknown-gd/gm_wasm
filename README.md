@@ -2,7 +2,7 @@
 
 Native `WebAssembly` backend for Garry’s Mod servers and clients ([WAMR](https://github.com/bytecodealliance/wasm-micro-runtime)), used by Dreamwork's `std.WebAssembly`.
 
-- **Runtime:** WAMR fast interpreter, plus trusted `.aot` modules at near-native speed (experimental, see [AOT](#aot)).
+- **Runtime:** WAMR fast interpreter. AOT is disabled (see [AOT](#aot)).
 - **Wasm features:** SIMD128 (not on Windows, where WAMR's SIMDe backend is unsupported), tail calls, bulk memory, reference types and multi-value.
 - **WASI preview 1:** a sandboxed shim. It has no files and no environment; stdout and stderr are forwarded to Lua, clocks and random are real, and unknown calls return `ENOSYS`.
 - **Synchronous calls:** they run on the calling thread under a deadline, with no frame of latency.
@@ -23,17 +23,13 @@ cmake --build --preset linux64
 
 ### AOT
 
-AOT is **experimental**: the loader is built in but no `.aot` module has been tested yet. AOT files are native code, so load them only from trusted sources (`allow_aot`).
+AOT is **disabled** (`features().aot` is `false`). `-DGM_WASM_AOT=ON` re-enables the loader on Linux for experiments, but it is not safe to ship:
 
-This runtime keeps the host's signal handlers (`WAMR_DISABLE_HW_BOUND_CHECK`), so compile every module with both of these flags:
+- Stock `wamrc` emits the terminate checks only for modules with shared memory, which this runtime doesn't support. AOT code ignores deadlines, and `close` or shutdown waits forever on a runaway loop. The `aot_deadline_and_terminate_stop_a_running_loop` test hangs for this reason.
+- `.aot` files are native code, and the runtime can't verify how they were compiled. Without `wamrc --bounds-checks=1`, out-of-bounds accesses corrupt the game process instead of trapping.
+- WAMR's AOT loader doesn't compile under MSVC with the DLL runtime (C2099), so Windows can't enable it.
 
-```sh
-wamrc --bounds-checks=1 --enable-multi-thread -o module.aot module.wasm                  # x86_64
-wamrc --bounds-checks=1 --enable-multi-thread --target=i386 -o module.aot module.wasm    # 32-bit
-```
-
-- Without `--bounds-checks=1`, 64-bit `wamrc` relies on hardware traps this runtime doesn't install, so out-of-bounds accesses corrupt the game process instead of trapping.
-- Without `--enable-multi-thread`, the code never checks the suspend flags, so deadlines and `close` can't stop it.
+With `-DGM_WASM_AOT=ON -DGM_WASM_TESTS=ON` and a `wamrc` matching the pinned WAMR (2.4.6, `nixpkgs#wamrc`) on `PATH`, the tests also build `.aot` fixtures.
 
 ### Tests
 
@@ -65,7 +61,7 @@ cmake --build build/dev --target wasm_core_tests
 
 `imports_json` has the shape `{ "module": { "name": "lua" | <number> } }`. `"lua"` marks a Lua function; a number is a constant result.
 
-`options_json` accepts `allow_aot` (default `false`; AOT files are native code, so allow them only for trusted sources), `wasi` (default `true`) and `stack_size` (default 256 KiB).
+`options_json` accepts `allow_aot` (default `false`; only meaningful in a `GM_WASM_AOT` build), `wasi` (default `true`) and `stack_size` (default 256 KiB).
 
 The `info_json` from a load has the shape `{ "exports": [{ name, kind, params?, results? }], "imports": [{ module, name, params, results }] }`. Export and import indices are positions in these arrays, starting at 0.
 

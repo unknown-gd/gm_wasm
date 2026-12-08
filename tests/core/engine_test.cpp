@@ -188,10 +188,87 @@ TEST(terminate_from_another_thread_stops_a_running_call) {
 
 TEST(aot_bytes_are_refused_unless_allowed) {
     std::string error;
+    const std::string aot("\0aot\x03\0\0\0", 8);
 
-    CHECK(Instance::load(std::string("\0aot\x03\0\0\0", 8), {}, {}, error) == nullptr);
+    CHECK(Instance::load(aot, {}, {}, error) == nullptr);
+#if GM_WASM_AOT
     CHECK_MSG(error.find("trusted") != std::string::npos, error);
+#else
+    CHECK_MSG(error == "AOT modules are not supported by this build", error);
+
+    Options options;
+    options.allow_aot = true;
+    CHECK(Instance::load(aot, {}, options, error) == nullptr);
+    CHECK_MSG(error == "AOT modules are not supported by this build", error);
+#endif
 }
+
+#if GM_WASM_AOT_FIXTURES
+static std::unique_ptr<Instance> load_aot(const std::string &name, Resolver resolver = {}) {
+    Options options;
+    options.allow_aot = true;
+
+    std::string error;
+    auto instance = Instance::load(fixture(name, ".aot"), std::move(resolver), options, error);
+    CHECK_MSG(instance != nullptr, error);
+
+    return instance;
+}
+
+TEST(aot_module_runs_values_imports_and_memory) {
+    auto instance = load_aot("basic");
+    CHECK(call1(*instance, "add", {Value::i32(20), Value::i32(22)}).of.i32 == 42);
+    CHECK(call1(*instance, "echo64", {Value::i64(INT64_MIN)}).of.i64 == INT64_MIN);
+    CHECK(std::signbit(call1(*instance, "echof", {Value::f64(-0.0)}).of.f64));
+
+    std::string error;
+    CHECK(instance->write("", 100, "\x7f", error));
+    CHECK(call1(*instance, "load8", {Value::i32(100)}).of.i32 == 0x7f);
+
+    Resolver resolver = [](const Import &, size_t) -> HostFunction {
+        return [](const std::vector<Value> &args, std::vector<Value> &results, std::string &) {
+            results.empty() ? void() : void(results[0] = Value::f64(args[0].of.i32 * args[1].of.f64));
+            return true;
+        };
+    };
+    auto imports = load_aot("imports", resolver);
+    CHECK(call1(*imports, "apply", {Value::i32(3), Value::f64(1.5)}).of.f64 == 4.5);
+}
+
+TEST(aot_out_of_bounds_access_traps_instead_of_crashing) {
+    auto instance = load_aot("basic");
+    std::vector<Value> out;
+    std::string error;
+
+    // memory is one 64 KiB page: --bounds-checks=1 must turn this into a trap
+    CHECK(!instance->call(
+        instance->function("load8"), {Value::i32(0x7fffffff)}, out, Instance::no_deadline, error));
+    CHECK_MSG(error == "out of bounds memory access", error);
+    CHECK(call1(*instance, "add", {Value::i32(1), Value::i32(2)}).of.i32 == 3);
+}
+
+// Red with stock wamrc: it emits the suspend-flag checks only for shared memory, so this hangs.
+// The reason AOT is off by default (GM_WASM_AOT).
+TEST(aot_deadline_and_terminate_stop_a_running_loop) {
+    auto instance = load_aot("basic");
+    std::vector<Value> out;
+    std::string error;
+
+    // --enable-multi-thread emits the suspend-flag checks wasm_runtime_terminate relies on
+    CHECK(
+        !instance->call(instance->function("spin"), {}, out, std::chrono::milliseconds(50), error));
+    CHECK_MSG(error.find("deadline") != std::string::npos, error);
+    CHECK(call1(*instance, "add", {Value::i32(1), Value::i32(2)}).of.i32 == 3);
+
+    std::thread killer([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        instance->terminate();
+    });
+    CHECK(!instance->call(instance->function("spin"), {}, out, Instance::no_deadline, error));
+    killer.join();
+    CHECK_MSG(error == "terminated", error);
+}
+#endif
 
 TEST(concurrent_loads_keep_their_own_import_bindings) {
     auto worker = [](double factor, bool &ok) {

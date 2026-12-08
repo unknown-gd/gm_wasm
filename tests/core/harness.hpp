@@ -40,8 +40,8 @@ struct TestRegistrar {
                                      ": CHECK(" #cond ") failed: " + (msg));                       \
     } while (0)
 
-inline std::string fixture(const std::string &name) {
-    std::ifstream file(std::string(GM_WASM_FIXTURE_DIR) + "/" + name + ".wasm", std::ios::binary);
+inline std::string fixture(const std::string &name, const char *extension = ".wasm") {
+    std::ifstream file(std::string(GM_WASM_FIXTURE_DIR) + "/" + name + extension, std::ios::binary);
     if (!file)
         throw std::runtime_error("missing fixture " + name);
 

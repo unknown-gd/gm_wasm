@@ -1,6 +1,8 @@
 #pragma once
+
 // Lua-free WebAssembly core: module loading, calls with deadlines, memory and globals.
 // Every Instance method except terminate() must be called by one thread at a time.
+
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -24,10 +26,30 @@ struct Value {
         double f64;
     } of {};
 
-    static Value i32(int32_t v) { Value r; r.kind = Kind::i32; r.of.i32 = v; return r; }
-    static Value i64(int64_t v) { Value r; r.kind = Kind::i64; r.of.i64 = v; return r; }
-    static Value f32(float v) { Value r; r.kind = Kind::f32; r.of.f32 = v; return r; }
-    static Value f64(double v) { Value r; r.kind = Kind::f64; r.of.f64 = v; return r; }
+    static Value i32(int32_t v) {
+        Value r;
+        r.kind = Kind::i32;
+        r.of.i32 = v;
+        return r;
+    }
+    static Value i64(int64_t v) {
+        Value r;
+        r.kind = Kind::i64;
+        r.of.i64 = v;
+        return r;
+    }
+    static Value f32(float v) {
+        Value r;
+        r.kind = Kind::f32;
+        r.of.f32 = v;
+        return r;
+    }
+    static Value f64(double v) {
+        Value r;
+        r.kind = Kind::f64;
+        r.of.f64 = v;
+        return r;
+    }
 };
 
 struct Signature {
@@ -48,8 +70,8 @@ struct Import {
 
 // A host function: reads `args`, writes `results` (pre-sized, kinds set). Returning false traps
 // the guest with `error`.
-using HostFunction =
-    std::function<bool(const std::vector<Value> &args, std::vector<Value> &results, std::string &error)>;
+using HostFunction = std::function<bool(const std::vector<Value> &args, std::vector<Value> &results,
+                                        std::string &error)>;
 
 // Returns the host function for an import, or an empty function when it is not bound.
 using Resolver = std::function<HostFunction(const Import &import, size_t index)>;
@@ -76,7 +98,7 @@ Features features();
 void shutdown();
 
 class Instance {
-  public:
+public:
     using Duration = std::chrono::milliseconds;
     static constexpr Duration no_deadline {0};
 

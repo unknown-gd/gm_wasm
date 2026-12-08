@@ -48,6 +48,8 @@ FetchContent_Declare(simde
     URL_HASH SHA256=ed2a3268658f2f2a9b5367628a85ccd4cf9516460ed8604eed369653d49b25fb)
 
 FetchContent_MakeAvailable(wamr json)
+
+option(GM_WASM_AOT "Accept trusted .aot modules (Linux only, cannot be interrupted, see src/engine)" OFF)
 add_subdirectory(src/engine)
 
 option(GM_WASM_TESTS "Build the Lua-free core tests (needs wat2wasm)" OFF)
@@ -88,6 +90,32 @@ if(GM_WASM_TESTS)
         list(APPEND fixture_outputs "${out}")
     endforeach()
 
+    # Optional AOT fixtures: wamrc must match the pinned WAMR (AOT format version).
+    find_program(WAMRC wamrc)
+
+    if(GM_WASM_AOT AND WAMRC AND NOT WIN32)
+        if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+            set(aot_target --target=i386)
+        else()
+            set(aot_target --target=x86_64)
+        endif()
+
+        foreach(stem basic imports)
+            set(wasm "${CMAKE_CURRENT_BINARY_DIR}/fixtures/${stem}.wasm")
+            set(out "${CMAKE_CURRENT_BINARY_DIR}/fixtures/${stem}.aot")
+
+            add_custom_command(OUTPUT "${out}"
+                COMMAND "${WAMRC}" ${aot_target} --bounds-checks=1 --enable-multi-thread -o "${out}" "${wasm}"
+                DEPENDS "${wasm}")
+
+            list(APPEND fixture_outputs "${out}")
+        endforeach()
+
+        set(aot_fixtures 1)
+    else()
+        set(aot_fixtures 0)
+    endif()
+
     add_custom_target(wasm_fixtures DEPENDS ${fixture_outputs})
     file(GLOB test_sources CONFIGURE_DEPENDS tests/core/*.cpp)
 
@@ -95,7 +123,8 @@ if(GM_WASM_TESTS)
     add_dependencies(wasm_core_tests wasm_fixtures)
 
     target_compile_definitions(wasm_core_tests PRIVATE
-        GM_WASM_FIXTURE_DIR="${CMAKE_CURRENT_BINARY_DIR}/fixtures")
+        GM_WASM_FIXTURE_DIR="${CMAKE_CURRENT_BINARY_DIR}/fixtures"
+        GM_WASM_AOT_FIXTURES=${aot_fixtures})
 
     target_link_libraries(wasm_core_tests PRIVATE wasm_core)
     enable_testing()
