@@ -244,7 +244,19 @@ bool LuaAPI::load() {
         bind(lib, "lua_pushcclosure", lua_pushcclosure, error_) &&
         bind(lib, "lua_createtable", lua_createtable, error_) &&
         bind(lib, "lua_setfield", lua_setfield, error_) &&
-        bind(lib, "lua_tolstring", lua_tolstring, error_);
+        bind(lib, "lua_tolstring", lua_tolstring, error_) &&
+        bind(lib, "lua_gettop", lua_gettop, error_) &&
+        bind(lib, "lua_settop", lua_settop, error_) &&
+        bind(lib, "lua_type", lua_type, error_) &&
+        bind(lib, "lua_tonumber", lua_tonumber, error_) &&
+        bind(lib, "lua_toboolean", lua_toboolean, error_) &&
+        bind(lib, "lua_pushnumber", lua_pushnumber, error_) &&
+        bind(lib, "lua_pushboolean", lua_pushboolean, error_) &&
+        bind(lib, "lua_rawgeti", lua_rawgeti, error_) &&
+        bind(lib, "lua_pcall", lua_pcall, error_) &&
+        bind(lib, "lua_checkstack", lua_checkstack, error_) &&
+        bind(lib, "luaL_ref", luaL_ref, error_) &&
+        bind(lib, "luaL_unref", luaL_unref, error_);
 
     if (!ok) {
         std::fprintf(stderr, "wasm: %s\n", error_.c_str());
@@ -273,6 +285,18 @@ void LuaAPI::unload() {
     lua_setfield = nullptr;
     lua_tolstring = nullptr;
     lua_error = nullptr;
+    lua_gettop = nullptr;
+    lua_settop = nullptr;
+    lua_type = nullptr;
+    lua_tonumber = nullptr;
+    lua_toboolean = nullptr;
+    lua_pushnumber = nullptr;
+    lua_pushboolean = nullptr;
+    lua_rawgeti = nullptr;
+    lua_pcall = nullptr;
+    lua_checkstack = nullptr;
+    luaL_ref = nullptr;
+    luaL_unref = nullptr;
 }
 
 LuaAPI &lua_api() {

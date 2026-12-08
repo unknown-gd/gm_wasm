@@ -1,7 +1,14 @@
+// Lua binding of the core (`wasm` global). Instances live behind integer ids, each owns a worker
+// thread for asynchronous operations; `call` / `run` execute synchronously on the calling (main)
+// thread when the instance is idle. See README.md for the protocol.
+#include "engine.hpp"
 #include "lua.hpp"
+
+#include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <condition_variable>
-#include <cstring>
+#include <cstdlib>
 #include <deque>
 #include <map>
 #include <memory>
@@ -9,7 +16,6 @@
 #include <nlohmann/json.hpp>
 #include <thread>
 #include <vector>
-#include <wasm_export.h>
 
 #ifdef _WIN32
 #define EXPORT extern "C" __declspec(dllexport)
@@ -19,393 +25,768 @@
 
 namespace {
 using Json = nlohmann::json;
-using Error = std::runtime_error;
-struct Packet {
-    std::string header, bytes;
-};
-std::mutex mutex;
-std::condition_variable wake;
-std::deque<Packet> requests, replies;
-std::thread worker;
-bool stopping = false;
+using gmwasm::Instance;
+using gmwasm::Kind;
+using gmwasm::Value;
+using namespace std::chrono_literals;
 
-void emit(Json header, std::string bytes = {}) {
-    Packet packet {header.dump(), std::move(bytes)};
-    std::lock_guard lock(mutex);
-    replies.push_back(std::move(packet));
+// ---------------------------------------------------------------------------------------------
+// Messages for `poll`
+
+struct Message {
+    enum class Type { load, reply, import, output } type;
+    int id = 0;
+    int request = 0;
+    bool ok = true;
+    bool has_text = false; // reply carries `text` (data or error) instead of `values`
+    std::string text;
+    std::vector<Value> values;
+    uint64_t token = 0;
+    size_t index = 0;
+    int fd = 0;
+};
+
+std::mutex messages_mutex;
+std::deque<Message> messages;
+
+void emit(Message message) {
+    std::lock_guard lock(messages_mutex);
+    messages.push_back(std::move(message));
 }
 
-const char *type_name(wasm_valkind_t kind) {
-    switch (kind) {
-    case WASM_I32:
-        return "i32";
-    case WASM_I64:
-        return "i64";
-    case WASM_F32:
-        return "f32";
-    case WASM_F64:
-        return "f64";
-    case WASM_V128:
-        return "v128";
-    case WASM_FUNCREF:
-        return "funcref";
+// ---------------------------------------------------------------------------------------------
+// Lua values <-> Wasm values. i64 travels as a decimal string (Lua numbers are doubles).
+
+bool parse_i64(std::string_view text, int64_t &out) {
+    if (text.empty())
+        return false;
+    bool negative = text[0] == '-';
+    size_t i = negative || text[0] == '+' ? 1 : 0;
+    if (i == text.size())
+        return false;
+    uint64_t value = 0;
+    for (; i < text.size(); ++i) {
+        if (text[i] < '0' || text[i] > '9')
+            return false;
+        const uint64_t digit = static_cast<uint64_t>(text[i] - '0');
+        if (value > (UINT64_MAX - digit) / 10)
+            return false;
+        value = value * 10 + digit;
+    }
+    // Unsigned values above INT64_MAX wrap, the way BigInt.asIntN(64) does.
+    out = static_cast<int64_t>(negative ? 0 - value : value);
+    return true;
+}
+
+bool to_value(const LuaState &lua, int index, Value &value, std::string &error) {
+    switch (lua.type(index)) {
+    case LUA_TNUMBER:
+        value = Value::f64(lua.to_number(index));
+        return true;
+    case LUA_TBOOLEAN:
+        value = Value::i32(lua.to_boolean(index) ? 1 : 0);
+        return true;
+    case LUA_TNIL:
+    case -1: // none
+        value = Value::i32(0);
+        return true;
+    case LUA_TSTRING: {
+        int64_t parsed = 0;
+        if (parse_i64(lua.get_string(index), parsed)) {
+            value = Value::i64(parsed);
+            return true;
+        }
+        error = "expected a decimal i64 string, got '" + std::string(lua.get_string(index)) + "'";
+        return false;
+    }
     default:
-        return "externref";
+        error = "Wasm values must be numbers, i64 decimal strings, booleans or nil";
+        return false;
     }
 }
 
-Json encode(wasm_val_t v) {
-    if (v.kind == WASM_I64)
-        return {{"i64", std::to_string(v.of.i64)}};
-    if (v.kind == WASM_I32)
-        return v.of.i32;
-    if (v.kind != WASM_F32 && v.kind != WASM_F64)
-        throw Error("unsupported Wasm value type");
-    double n = v.kind == WASM_F32 ? v.of.f32 : v.of.f64;
-    if (std::isnan(n))
-        return {{"f", "NaN"}};
-    if (std::isinf(n))
-        return {{"f", n < 0 ? "-Infinity" : "Infinity"}};
-    if (n == 0 && std::signbit(n))
-        return {{"f", "-0"}};
-    return n;
-}
-
-wasm_val_t decode(wasm_valkind_t kind, const Json &value) {
-    wasm_val_t v {};
-    v.kind = kind;
-    if (kind == WASM_I64) {
-        const auto text = value.is_string() ? value.get<std::string>() : value.dump();
-        size_t used = 0;
-        v.of.i64 = std::stoll(text, &used);
-        if (used != text.size())
-            throw Error("expected an i64 integer");
-        return v;
+void push_value(const LuaState &lua, const Value &value) {
+    switch (value.kind) {
+    case Kind::i32:
+        lua.push_number(value.of.i32);
+        break;
+    case Kind::i64:
+        lua.push_string(std::to_string(value.of.i64));
+        break;
+    case Kind::f32:
+        lua.push_number(value.of.f32);
+        break;
+    default:
+        lua.push_number(value.of.f64);
+        break;
     }
-    double number = 0;
-    if (value.is_number())
-        number = value.get<double>();
-    else if (value.is_string())
-        number = std::stod(value.get<std::string>());
-    else if (value.is_boolean())
-        number = value.get<bool>() ? 1 : 0;
-    else if (!value.is_null())
-        throw Error("expected a numeric Wasm argument");
-
-    if (kind == WASM_I32) {
-        double bits = std::isfinite(number) ? std::fmod(std::trunc(number), 4294967296.0) : 0;
-        if (bits < 0)
-            bits += 4294967296.0;
-        v.of.i32 = static_cast<int32_t>(static_cast<uint32_t>(bits));
-    } else if (kind == WASM_F32)
-        v.of.f32 = static_cast<float>(number);
-    else if (kind == WASM_F64)
-        v.of.f64 = number;
-    else
-        throw Error("unsupported Wasm value type");
-    return v;
 }
 
-struct Import {
-    int id;
-    std::string group, name;
-    bool notify;
-    wasm_func_type_t type {};
-    uint64_t result_bits {};
+// ---------------------------------------------------------------------------------------------
+// Operations shared by the synchronous (`call`, `run`) and asynchronous (`submit`) paths.
+
+struct Operation {
+    enum class Type { call, read, write, size, grow, get, set } type;
+    int function = -1;
+    std::chrono::milliseconds deadline {0};
+    std::vector<Value> args;
+    std::string memory, data;
+    uint64_t offset = 0, length = 0;
+    uint32_t pages = 0;
 };
 
-void imported(wasm_exec_env_t env, uint64_t *slots) {
-    auto &fn = *static_cast<Import *>(wasm_runtime_get_function_attachment(env));
-    try {
-        if (fn.notify) {
-            Json args = Json::array();
-            for (unsigned i = 0; i < wasm_func_type_get_param_count(fn.type); ++i) {
-                wasm_val_t v {};
-                v.kind = wasm_func_type_get_param_valkind(fn.type, i);
-                std::memcpy(&v.of, slots + i, sizeof(uint64_t));
-                args.push_back(encode(v));
-            }
-            emit({{"id", fn.id},
-                  {"event", "import"},
-                  {"group", fn.group},
-                  {"name", fn.name},
-                  {"args", args}});
-        }
-        if (wasm_func_type_get_result_count(fn.type))
-            slots[0] = fn.result_bits;
-    } catch (const std::exception &e) {
-        wasm_runtime_set_exception(wasm_runtime_get_module_inst(env), e.what());
-    }
-}
-
-struct Instance {
-    std::string bytes;
-    wasm_module_t module {};
-    wasm_module_inst_t inst {};
-    wasm_exec_env_t env {};
-    std::map<std::string, wasm_func_type_t> functions;
-    std::deque<Import> imports;
-    std::map<std::string, std::vector<NativeSymbol>> symbols;
-    std::string first_memory;
-    ~Instance() {
-        if (env)
-            wasm_runtime_destroy_exec_env(env);
-        if (inst)
-            wasm_runtime_deinstantiate(inst);
-        if (module)
-            wasm_runtime_unload(module);
-    }
-
-    Json load(int id, std::string binary, const Json &bindings) {
-        bytes = std::move(binary);
-        if (bytes.size() > UINT32_MAX || bytes.compare(0, 4, "\0asm", 4) != 0)
-            throw Error("invalid Wasm binary");
-        char error[512] {};
-        LoadArgs settings {};
-        settings.no_resolve = true;
-        module = wasm_runtime_load_ex(reinterpret_cast<uint8_t *>(bytes.data()),
-                                      bytes.size(),
-                                      &settings,
-                                      error,
-                                      sizeof(error));
-        if (!module)
-            throw Error(error);
-        for (int i = 0; i < wasm_runtime_get_import_count(module); ++i) {
-            wasm_import_t entry {};
-            wasm_runtime_get_import_type(module, i, &entry);
-            if (entry.kind != WASM_IMPORT_EXPORT_KIND_FUNC ||
-                !bindings.contains(entry.module_name) ||
-                !bindings.at(entry.module_name).contains(entry.name))
-                throw Error(std::string("missing host import ") + entry.module_name + "." +
-                            entry.name);
-            const auto &binding = bindings.at(entry.module_name).at(entry.name);
-            auto &fn = imports.emplace_back(Import {
-                id, entry.module_name, entry.name, binding.is_boolean(), entry.u.func_type});
-            if (wasm_func_type_get_result_count(fn.type) > 1)
-                throw Error("multi-value host imports unsupported");
-            if (!fn.notify && wasm_func_type_get_result_count(fn.type)) {
-                auto result = decode(wasm_func_type_get_result_valkind(fn.type, 0), binding);
-                std::memcpy(&fn.result_bits, &result.of, sizeof(fn.result_bits));
-            }
-            symbols[fn.group].push_back(
-                {fn.name.c_str(), reinterpret_cast<void *>(imported), nullptr, &fn});
-        }
-        // Registrations only serve this link. The resolved attachments live with the instance.
-        bool registered = true;
-        for (auto &[group, syms] : symbols)
-            registered &=
-                wasm_runtime_register_natives_raw(group.c_str(), syms.data(), syms.size());
-        wasm_runtime_resolve_symbols(module);
-        if (registered)
-            inst = wasm_runtime_instantiate(module, 128 * 1024, 0, error, sizeof(error));
-        for (auto &[group, syms] : symbols)
-            wasm_runtime_unregister_natives(group.c_str(), syms.data());
-        if (!inst)
-            throw Error(*error ? error : "failed to link Wasm imports");
-        env = wasm_runtime_create_exec_env(inst, 128 * 1024);
-        if (!env)
-            throw Error("failed to allocate Wasm stack");
-        Json exports = Json::array();
-        for (int i = 0; i < wasm_runtime_get_export_count(module); ++i) {
-            wasm_export_t e {};
-            wasm_runtime_get_export_type(module, i, &e);
-            static const char *names[] = {"function", "table", "memory", "global"};
-            Json item {{"name", e.name}, {"kind", names[e.kind]}};
-            if (e.kind == WASM_IMPORT_EXPORT_KIND_MEMORY && first_memory.empty())
-                first_memory = e.name;
-            if (e.kind == WASM_IMPORT_EXPORT_KIND_FUNC) {
-                auto t = functions[e.name] = e.u.func_type;
-                Json params = Json::array(), results = Json::array();
-                for (unsigned j = 0; j < wasm_func_type_get_param_count(t); ++j)
-                    params.push_back(type_name(wasm_func_type_get_param_valkind(t, j)));
-                for (unsigned j = 0; j < wasm_func_type_get_result_count(t); ++j)
-                    results.push_back(type_name(wasm_func_type_get_result_valkind(t, j)));
-                item["params"] = params;
-                item["results"] = results;
-            }
-            exports.push_back(std::move(item));
-        }
-        return exports;
-    }
-
-    Json call(const Json &args) {
-        auto name = args.at(0).get<std::string>();
-        auto type = functions.at(name);
-        const auto &values = args.at(1);
-        std::vector<wasm_val_t> in, out(wasm_func_type_get_result_count(type));
-        if (values.size() != wasm_func_type_get_param_count(type))
-            throw Error("wrong Wasm argument count");
-        for (unsigned i = 0; i < values.size(); ++i)
-            in.push_back(decode(wasm_func_type_get_param_valkind(type, i), values[i]));
-        auto fn = wasm_runtime_lookup_function(inst, name.c_str());
-        wasm_runtime_set_instruction_count_limit(env, INT32_MAX);
-        if (!wasm_runtime_call_wasm_a(env, fn, out.size(), out.data(), in.size(), in.data())) {
-            std::string error = wasm_runtime_get_exception(inst);
-            wasm_runtime_clear_exception(inst);
-            throw Error(error);
-        }
-        Json result = Json::array();
-        for (auto v : out)
-            result.push_back(encode(v));
-        return result;
-    }
-
-    Json execute(const std::string &op, const Json &args, std::string &data) {
-        if (op == "call")
-            return call(args);
-        if (op == "eval")
-            throw Error("JavaScript evaluation requires a browser-backed WebAssembly instance");
-        if (op == "get" || op == "set") {
-            wasm_global_inst_t global {};
-            if (!wasm_runtime_get_export_global_inst(
-                    inst, args.at(0).get_ref<const std::string &>().c_str(), &global))
-                throw Error("unknown exported global");
-            if (global.kind > WASM_F64)
-                throw Error("unsupported global type");
-            const auto width = global.kind == WASM_I64 || global.kind == WASM_F64 ? 8 : 4;
-            wasm_val_t v {};
-            v.kind = global.kind;
-            if (op == "get") {
-                std::memcpy(&v.of, global.global_data, width);
-                return Json::array({encode(v)});
-            }
-            if (!global.is_mutable)
-                throw Error("immutable global");
-            v = decode(global.kind, args.at(1));
-            std::memcpy(global.global_data, &v.of, width);
-            return Json::array();
-        }
-        const auto name = args.at(0).is_null() ? first_memory : args.at(0).get<std::string>();
-        auto memory = wasm_runtime_lookup_memory(inst, name.c_str());
-        if (!memory)
-            throw Error("unknown exported memory");
-        const uint64_t pages = wasm_memory_get_cur_page_count(memory);
-        const uint64_t size = pages * wasm_memory_get_bytes_per_page(memory);
-        if (op == "size")
-            return Json::array({size});
-        if (op == "grow") {
-            if (!wasm_memory_enlarge(memory, args.at(1).get<uint32_t>()))
-                throw Error("memory growth failed");
-            return Json::array({pages});
-        }
-        auto offset = args.at(1).get<uint64_t>();
-        auto length = op == "write" ? data.size() : args.at(2).get<uint64_t>();
-        if (offset > size || length > size - offset)
-            throw Error("memory access out of bounds");
-        auto base = static_cast<char *>(wasm_memory_get_base_address(memory));
-        if (op == "write") {
-            if (length)
-                std::memcpy(base + offset, data.data(), length);
-            data.clear();
-        } else if (op == "read") {
-            if (length)
-                data.assign(base + offset, length);
-        } else
-            throw Error("unknown Wasm operation");
-        return Json::array();
-    }
+struct Result {
+    bool ok = true;
+    bool has_text = false;
+    std::string text;
+    std::vector<Value> values;
 };
 
-void run() {
-    bool initialized = wasm_runtime_init();
-    std::map<int, std::unique_ptr<Instance>> instances;
-    for (;;) {
-        Packet p;
+std::string optional_string(const LuaState &lua, int index) {
+    return lua.type(index) == LUA_TSTRING ? std::string(lua.get_string(index)) : std::string();
+}
+
+uint64_t to_offset(double number) { return number > 0 ? static_cast<uint64_t>(number) : 0; }
+
+// Reads `function_index, deadline_ms, ...args` starting at `index`.
+bool parse_call(const LuaState &lua, int index, Operation &op, std::string &error) {
+    op.type = Operation::Type::call;
+    op.function = static_cast<int>(lua.to_number(index));
+    op.deadline = std::chrono::milliseconds(static_cast<int64_t>(lua.to_number(index + 1)));
+    const int top = lua.top();
+    for (int i = index + 2; i <= top; ++i) {
+        Value value;
+        if (!to_value(lua, i, value, error))
+            return false;
+        op.args.push_back(value);
+    }
+    return true;
+}
+
+// Reads `op, ...` starting at `index`.
+bool parse_operation(const LuaState &lua, int index, Operation &op, std::string &error) {
+    const std::string_view name = lua.get_string(index);
+    if (name == "call")
+        return parse_call(lua, index + 1, op, error);
+    if (name == "read") {
+        op.type = Operation::Type::read;
+        op.memory = optional_string(lua, index + 1);
+        op.offset = to_offset(lua.to_number(index + 2));
+        op.length = to_offset(lua.to_number(index + 3));
+    } else if (name == "write") {
+        op.type = Operation::Type::write;
+        op.memory = optional_string(lua, index + 1);
+        op.offset = to_offset(lua.to_number(index + 2));
+        op.data = std::string(lua.get_string(index + 3));
+    } else if (name == "size") {
+        op.type = Operation::Type::size;
+        op.memory = optional_string(lua, index + 1);
+    } else if (name == "grow") {
+        op.type = Operation::Type::grow;
+        op.memory = optional_string(lua, index + 1);
+        op.pages = static_cast<uint32_t>(to_offset(lua.to_number(index + 2)));
+    } else if (name == "get" || name == "set") {
+        op.type = name == "get" ? Operation::Type::get : Operation::Type::set;
+        op.memory = optional_string(lua, index + 1); // global name
+        if (op.type == Operation::Type::set) {
+            Value value;
+            if (!to_value(lua, index + 2, value, error))
+                return false;
+            op.args.push_back(value);
+        }
+    } else {
+        error = "unknown Wasm operation '" + std::string(name) + "'";
+        return false;
+    }
+    return true;
+}
+
+Result execute(Instance &instance, const Operation &op) {
+    Result result;
+    std::string &error = result.text;
+    switch (op.type) {
+    case Operation::Type::call:
+        result.ok = instance.call(op.function, op.args, result.values, op.deadline, error);
+        break;
+    case Operation::Type::read:
+        result.ok = instance.read(op.memory, op.offset, op.length, result.text, error);
+        result.has_text = true;
+        break;
+    case Operation::Type::write:
+        result.ok = instance.write(op.memory, op.offset, op.data, error);
+        break;
+    case Operation::Type::size: {
+        uint64_t bytes = 0;
+        result.ok = instance.memory_size(op.memory, bytes, error);
+        result.values.push_back(Value::f64(static_cast<double>(bytes)));
+        break;
+    }
+    case Operation::Type::grow: {
+        uint64_t previous = 0;
+        result.ok = instance.grow(op.memory, op.pages, previous, error);
+        result.values.push_back(Value::f64(static_cast<double>(previous)));
+        break;
+    }
+    case Operation::Type::get: {
+        Value value;
+        result.ok = instance.get_global(op.memory, value, error);
+        result.values.push_back(value);
+        break;
+    }
+    case Operation::Type::set:
+        result.ok = instance.set_global(op.memory, op.args[0], error);
+        break;
+    }
+    if (!result.ok) {
+        result.has_text = true;
+        result.values.clear();
+    }
+    return result;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Instances
+
+// Set while the main thread runs guest code synchronously: Lua imports call straight into Lua.
+thread_local lua_State *current_lua = nullptr;
+int dispatcher_ref = -2; // LUA_NOREF
+
+struct Pending {
+    std::mutex mutex;
+    std::condition_variable wake;
+    bool done = false, ok = false;
+    Value value;
+    std::string error;
+};
+
+std::mutex pending_mutex;
+std::map<uint64_t, std::shared_ptr<Pending>> pending_imports;
+uint64_t next_token = 0;
+
+struct Slot {
+    int id = 0;
+    std::unique_ptr<Instance> instance;  // owned by whoever holds `exec`
+    std::atomic<Instance *> ready {nullptr}; // published once loaded
+    std::mutex exec;
+    std::mutex queue_mutex;
+    std::condition_variable queue_wake;
+    std::deque<std::function<Message()>> queue;
+    std::atomic<int> outstanding {0}; // queued + running async tasks
+    std::atomic<bool> closing {false};
+    // Thread running a synchronous operation: its Lua imports may touch memory / globals again.
+    std::atomic<std::thread::id> owner {};
+    // The worker waits inside a host import for Lua: the guest is suspended, the main thread may
+    // read and write memory / globals meanwhile (no calls).
+    std::atomic<bool> parked {false};
+    std::thread worker;
+
+    void start() {
+        worker = std::thread([this] {
+            for (;;) {
+                std::function<Message()> task;
+                {
+                    std::unique_lock lock(queue_mutex);
+                    queue_wake.wait(lock, [this] { return closing || !queue.empty(); });
+                    if (closing)
+                        return;
+                    task = std::move(queue.front());
+                    queue.pop_front();
+                }
+                Message message = task();
+                --outstanding; // before the reply: its continuation may run `call` right away
+                emit(std::move(message));
+            }
+        });
+    }
+
+    void post(std::function<Message()> task) {
+        ++outstanding;
         {
-            std::unique_lock lock(mutex);
-            wake.wait(lock, [] { return stopping || !requests.empty(); });
-            if (stopping)
-                break;
-            p = std::move(requests.front());
-            requests.pop_front();
+            std::lock_guard lock(queue_mutex);
+            queue.push_back(std::move(task));
         }
-        Json reply;
-        try {
-            auto cmd = Json::parse(p.header);
-            int id = cmd.at("id");
-            std::string op = cmd.at("op");
-            reply = {{"id", id},
-                     {"request", cmd.value("request", 0)},
-                     {"event", op == "load" ? "load" : "reply"}};
-            if (op == "close") {
-                instances.erase(id);
-                continue;
-            }
-            if (!initialized)
-                throw Error("WAMR initialization failed");
-            if (op == "load") {
-                auto instance = std::make_unique<Instance>();
-                reply["values"] = instance->load(id, std::move(p.bytes), cmd.at("imports"));
-                instances[id] = std::move(instance);
-                p.bytes.clear();
-            } else {
-                reply["values"] = instances.at(id)->execute(op, cmd.at("args"), p.bytes);
-            }
-            emit(reply, std::move(p.bytes));
-        } catch (const std::exception &e) {
-            reply["error"] = e.what();
-            emit(reply);
-        }
+        queue_wake.notify_one();
     }
-    instances.clear();
-    if (initialized)
-        wasm_runtime_destroy();
+
+    // Main thread only. Terminates the running call, waits for the worker to leave.
+    void close() {
+        if (closing.exchange(true))
+            return;
+        if (Instance *loaded = ready.load())
+            loaded->terminate();
+        queue_wake.notify_one();
+        if (worker.joinable())
+            worker.join();
+    }
+
+    ~Slot() { close(); }
+};
+
+std::map<int, std::shared_ptr<Slot>> slots;
+int next_id = 0;
+
+std::shared_ptr<Slot> find_slot(int id) {
+    auto it = slots.find(id);
+    return it == slots.end() ? nullptr : it->second;
 }
 
-int send(lua_State *L) {
+// Calls the Lua dispatcher `( id, import_index, ...args ) -> result` on the main thread.
+bool dispatch_on_main(lua_State *L, int id, size_t index, const std::vector<Value> &args, std::vector<Value> &results,
+                      std::string &error) {
     LuaState lua(L);
-    auto [s, n] = lua.get_string_data(1);
-    auto [bytes, len] = lua.get_string_data(2);
-    if (!s)
-        lua.error("expected a Wasm command");
-    {
-        std::lock_guard lock(mutex);
-        if (!worker.joinable())
-            worker = std::thread(run);
-        requests.push_back({std::string(s, n), std::string(bytes ? bytes : "", len)});
+    const int top = lua.top();
+    if (!lua.check_stack(static_cast<int>(args.size()) + 4)) {
+        error = "Lua stack overflow";
+        return false;
     }
-    wake.notify_one();
+    lua.push_ref(dispatcher_ref);
+    if (lua.type(-1) != LUA_TFUNCTION) {
+        lua.set_top(top);
+        error = "no Lua import dispatcher";
+        return false;
+    }
+    lua.push_number(id);
+    lua.push_number(static_cast<double>(index));
+    for (const auto &value : args)
+        push_value(lua, value);
+    if (!lua.pcall(static_cast<int>(args.size()) + 2, 1)) {
+        error = std::string(lua.get_string(-1));
+        lua.set_top(top);
+        return false;
+    }
+    bool ok = true;
+    if (!results.empty())
+        ok = to_value(lua, -1, results[0], error);
+    lua.set_top(top);
+    return ok;
+}
+
+gmwasm::HostFunction lua_import(Slot *slot, size_t index) {
+    return [slot, index](const std::vector<Value> &args, std::vector<Value> &results, std::string &error) {
+        if (current_lua)
+            return dispatch_on_main(current_lua, slot->id, index, args, results, error);
+
+        Message message {Message::Type::import};
+        message.id = slot->id;
+        message.index = index;
+        message.values = args;
+        if (results.empty()) { // nothing to wait for: notify Lua and continue
+            emit(std::move(message));
+            return true;
+        }
+
+        // Block the worker until Lua resolves the import from `poll`.
+        auto pending = std::make_shared<Pending>();
+        {
+            std::lock_guard lock(pending_mutex);
+            message.token = ++next_token;
+            pending_imports[message.token] = pending;
+        }
+        const uint64_t token = message.token;
+        slot->parked = true;
+        emit(std::move(message));
+        struct Unpark {
+            Slot *slot;
+            ~Unpark() { slot->parked = false; }
+        } unpark {slot};
+        std::unique_lock lock(pending->mutex);
+        while (!pending->done) {
+            Instance *loaded = slot->ready.load();
+            if (slot->closing || (loaded && loaded->interrupted())) {
+                lock.unlock();
+                std::lock_guard guard(pending_mutex);
+                pending_imports.erase(token);
+                error = "interrupted while waiting for Lua";
+                return false;
+            }
+            pending->wake.wait_for(lock, 5ms);
+        }
+        if (!pending->ok) {
+            error = pending->error;
+            return false;
+        }
+        results[0] = pending->value;
+        return true;
+    };
+}
+
+void describe(const gmwasm::Signature &signature, Json &item) {
+    Json params = Json::array(), results = Json::array();
+    for (Kind kind : signature.params)
+        params.push_back(gmwasm::kind_name(kind));
+    for (Kind kind : signature.results)
+        results.push_back(gmwasm::kind_name(kind));
+    item["params"] = std::move(params);
+    item["results"] = std::move(results);
+}
+
+std::string describe(const Instance &instance) {
+    static const char *kinds[] = {"function", "table", "memory", "global"};
+    Json exports = Json::array(), imports = Json::array();
+    for (const auto &entry : instance.exports()) {
+        Json item {{"name", entry.name}, {"kind", kinds[static_cast<int>(entry.type)]}};
+        if (entry.type == gmwasm::Export::Type::function)
+            describe(entry.signature, item);
+        exports.push_back(std::move(item));
+    }
+    for (const auto &entry : instance.imports()) {
+        Json item {{"module", entry.module}, {"name", entry.name}};
+        describe(entry.signature, item);
+        imports.push_back(std::move(item));
+    }
+    return Json {{"exports", exports}, {"imports", imports}}.dump();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lua functions
+
+int l_features(lua_State *L) {
+    LuaState lua(L);
+    const auto features = gmwasm::features();
+    lua.new_table(8);
+    lua.push_string(features.mode);
+    lua.set_field(-2, "mode");
+    lua.push_boolean(features.aot);
+    lua.set_field(-2, "aot");
+    lua.push_boolean(features.simd);
+    lua.set_field(-2, "simd");
+    lua.push_boolean(features.wasi);
+    lua.set_field(-2, "wasi");
+    lua.push_boolean(features.tail_calls);
+    lua.set_field(-2, "tail_calls");
+    lua.push_boolean(features.exceptions);
+    lua.set_field(-2, "exceptions");
+    lua.push_boolean(true);
+    lua.set_field(-2, "sync");
+    return 1;
+}
+
+// load( bytes, imports_json, options_json ) -> id
+// imports_json: { module = { name = "lua" | <number> } }; completion arrives through `poll`.
+int l_load(lua_State *L) {
+    LuaState lua(L);
+    std::string bytes(lua.get_string(1));
+    Json spec, options;
+    try {
+        spec = lua.type(2) == LUA_TSTRING ? Json::parse(lua.get_string(2)) : Json::object();
+        options = lua.type(3) == LUA_TSTRING ? Json::parse(lua.get_string(3)) : Json::object();
+    } catch (const std::exception &e) {
+        lua.error(std::string("invalid Wasm load arguments: ") + e.what());
+    }
+
+    auto slot = std::make_shared<Slot>();
+    slot->id = ++next_id;
+    slots[slot->id] = slot;
+    slot->start();
+
+    gmwasm::Options settings;
+    settings.allow_aot = options.value("allow_aot", false);
+    settings.wasi = options.value("wasi", true);
+    settings.stack_size = options.value("stack_size", settings.stack_size);
+    const int id = slot->id;
+    settings.output = [id](int fd, std::string_view text) {
+        Message message {Message::Type::output};
+        message.id = id;
+        message.fd = fd;
+        message.text = std::string(text);
+        emit(std::move(message));
+    };
+
+    Slot *raw = slot.get();
+    slot->post([raw, bytes = std::move(bytes), spec = std::move(spec), settings]() mutable {
+        gmwasm::Resolver resolver = [raw, &spec](const gmwasm::Import &import, size_t index) -> gmwasm::HostFunction {
+            auto group = spec.find(import.module);
+            if (group == spec.end() || !group->is_object())
+                return {};
+            auto binding = group->find(import.name);
+            if (binding == group->end())
+                return {};
+            if (binding->is_number()) {
+                const double constant = binding->get<double>();
+                return [constant](const std::vector<Value> &, std::vector<Value> &results, std::string &) {
+                    if (!results.empty())
+                        results[0] = Value::f64(constant);
+                    return true;
+                };
+            }
+            return lua_import(raw, index);
+        };
+        Message message {Message::Type::load};
+        message.id = raw->id;
+        std::lock_guard lock(raw->exec);
+        std::string error;
+        raw->instance = Instance::load(std::move(bytes), resolver, settings, error);
+        if (!raw->instance) {
+            message.ok = false;
+            message.text = error;
+        } else {
+            message.text = describe(*raw->instance);
+            raw->ready = raw->instance.get();
+        }
+        return message;
+    });
+
+    lua.push_number(id);
+    return 1;
+}
+
+// Pushes `true, ...values` / `true, text` or `false, error`.
+int push_result(const LuaState &lua, const Result &result) {
+    lua.check_stack(static_cast<int>(result.values.size()) + 2);
+    lua.push_boolean(result.ok);
+    if (result.has_text) {
+        lua.push_string(result.text);
+        return 2;
+    }
+    for (const auto &value : result.values)
+        push_value(lua, value);
+    return 1 + static_cast<int>(result.values.size());
+}
+
+// Runs `op` on the calling thread; returns nothing when the instance is busy or still loading
+// (the caller then uses `submit`), `false, error` when closed.
+using Parser = bool (*)(const LuaState &lua, int index, Operation &op, std::string &error);
+
+int run_sync(lua_State *L, Parser parse, int op_index) {
+    LuaState lua(L);
+    auto slot = find_slot(static_cast<int>(lua.to_number(1)));
+    if (!slot || slot->closing) {
+        lua.push_boolean(false);
+        lua.push_string("WebAssembly instance is closed");
+        return 2;
+    }
+    Instance *instance = slot->ready.load();
+    if (!instance)
+        return 0;
+
+    Operation op;
+    std::string error;
+    if (!parse(lua, op_index, op, error)) {
+        lua.push_boolean(false);
+        lua.push_string(error);
+        return 2;
+    }
+
+    // Inside a Lua import of this instance: the guest is suspended in the host call.
+    if (slot->owner.load() == std::this_thread::get_id() || slot->parked) {
+        if (op.type == Operation::Type::call) {
+            lua.push_boolean(false);
+            lua.push_string("re-entrant call into a running WebAssembly instance (memory and globals are allowed)");
+            return 2;
+        }
+        return push_result(lua, execute(*instance, op));
+    }
+
+    if (slot->outstanding > 0)
+        return 0;
+    std::unique_lock lock(slot->exec, std::try_to_lock);
+    if (!lock.owns_lock())
+        return 0;
+
+    slot->owner = std::this_thread::get_id();
+    lua_State *previous = current_lua;
+    current_lua = L;
+    Result result = execute(*instance, op);
+    current_lua = previous;
+    slot->owner = std::thread::id {};
+    return push_result(lua, result);
+}
+
+// call( id, function_index, deadline_ms, ...args ) -> true, ...results | false, error | (busy)
+int l_call(lua_State *L) { return run_sync(L, parse_call, 2); }
+
+// busy( id ) -> true while loading or while worker-thread operations are queued / running:
+// `call` / `run` would return nothing then, use `submit` to keep the order.
+int l_busy(lua_State *L) {
+    LuaState lua(L);
+    auto slot = find_slot(static_cast<int>(lua.to_number(1)));
+    lua.push_boolean(slot && !slot->closing && (!slot->ready.load() || (slot->outstanding > 0 && !slot->parked)));
+    return 1;
+}
+
+// run( id, op, ... ) -> true, ... | false, error | (busy)
+int l_run(lua_State *L) { return run_sync(L, parse_operation, 2); }
+
+// submit( id, request, op, ... ): the reply arrives through `poll`.
+int l_submit(lua_State *L) {
+    LuaState lua(L);
+    auto slot = find_slot(static_cast<int>(lua.to_number(1)));
+    const int request = static_cast<int>(lua.to_number(2));
+    Operation op;
+    std::string error;
+    if (!slot || slot->closing)
+        error = "WebAssembly instance is closed";
+    else
+        parse_operation(lua, 3, op, error);
+    if (!error.empty()) {
+        Message message {Message::Type::reply};
+        message.id = static_cast<int>(lua.to_number(1));
+        message.request = request;
+        message.ok = false;
+        message.has_text = true;
+        message.text = error;
+        emit(std::move(message));
+        return 0;
+    }
+    Slot *raw = slot.get();
+    slot->post([raw, request, op = std::move(op)] {
+        Message message {Message::Type::reply};
+        message.id = raw->id;
+        message.request = request;
+        std::lock_guard lock(raw->exec);
+        if (!raw->instance) {
+            message.ok = false;
+            message.has_text = true;
+            message.text = "WebAssembly module failed to load";
+        } else {
+            Result result = execute(*raw->instance, op);
+            message.ok = result.ok;
+            message.has_text = result.has_text;
+            message.text = std::move(result.text);
+            message.values = std::move(result.values);
+        }
+        return message;
+    });
     return 0;
 }
-int poll(lua_State *L) {
-    Packet p;
+
+// poll() -> "load", id, ok, info | error
+//         | "reply", id, request, ok, ...values | text
+//         | "import", id, token, import_index, ...args   (token 0: nothing to resolve)
+//         | "output", id, fd, text
+int l_poll(lua_State *L) {
+    Message message;
     {
-        std::lock_guard lock(mutex);
-        if (replies.empty())
+        std::lock_guard lock(messages_mutex);
+        if (messages.empty())
             return 0;
-        p = std::move(replies.front());
-        replies.pop_front();
+        message = std::move(messages.front());
+        messages.pop_front();
     }
     LuaState lua(L);
-    lua.push_string(p.header);
-    lua.push_string(p.bytes);
-    return 2;
+    lua.check_stack(static_cast<int>(message.values.size()) + 6);
+    switch (message.type) {
+    case Message::Type::load:
+        lua.push_string("load");
+        lua.push_number(message.id);
+        lua.push_boolean(message.ok);
+        lua.push_string(message.text);
+        return 4;
+    case Message::Type::reply: {
+        lua.push_string("reply");
+        lua.push_number(message.id);
+        lua.push_number(message.request);
+        Result result;
+        result.ok = message.ok;
+        result.has_text = message.has_text;
+        result.text = std::move(message.text);
+        result.values = std::move(message.values);
+        return 3 + push_result(lua, result);
+    }
+    case Message::Type::import:
+        lua.push_string("import");
+        lua.push_number(message.id);
+        lua.push_number(static_cast<double>(message.token));
+        lua.push_number(static_cast<double>(message.index));
+        for (const auto &value : message.values)
+            push_value(lua, value);
+        return 4 + static_cast<int>(message.values.size());
+    default:
+        lua.push_string("output");
+        lua.push_number(message.id);
+        lua.push_number(message.fd);
+        lua.push_string(message.text);
+        return 4;
+    }
 }
+
+// resolve( token, ok, value | error )
+int l_resolve(lua_State *L) {
+    LuaState lua(L);
+    std::shared_ptr<Pending> pending;
+    {
+        std::lock_guard lock(pending_mutex);
+        auto it = pending_imports.find(static_cast<uint64_t>(lua.to_number(1)));
+        if (it == pending_imports.end())
+            return 0;
+        pending = it->second;
+        pending_imports.erase(it);
+    }
+    std::lock_guard lock(pending->mutex);
+    pending->ok = lua.to_boolean(2);
+    if (pending->ok)
+        pending->ok = to_value(lua, 3, pending->value, pending->error);
+    else
+        pending->error = std::string(lua.get_string(3));
+    pending->done = true;
+    pending->wake.notify_one();
+    return 0;
+}
+
+int l_close(lua_State *L) {
+    LuaState lua(L);
+    auto it = slots.find(static_cast<int>(lua.to_number(1)));
+    if (it == slots.end())
+        return 0;
+    auto slot = it->second;
+    slots.erase(it);
+    slot->close();
+    return 0;
+}
+
+// dispatcher( fn ): fn( id, import_index, ...args ) -> result, used during synchronous calls.
+int l_dispatcher(lua_State *L) {
+    LuaState lua(L);
+    if (dispatcher_ref >= 0)
+        lua.unref(dispatcher_ref);
+    lua.set_top(1);
+    dispatcher_ref = lua.ref();
+    return 0;
+}
+
+void close_all() {
+    for (auto &[id, slot] : slots)
+        slot->close();
+    slots.clear();
+    std::lock_guard lock(pending_mutex);
+    pending_imports.clear();
+}
+
 } // namespace
+
 EXPORT int gmod13_open(lua_State *L) {
     if (!lua_api().load())
         return 0;
     LuaState lua(L);
-    lua.new_table();
-    lua.push_function(send);
-    lua.set_field(-2, "submit");
-    lua.push_function(poll);
-    lua.set_field(-2, "poll");
+    lua.new_table(12);
+    const std::pair<const char *, lua_CFunction> functions[] = {
+        {"features", l_features}, {"load", l_load},       {"call", l_call},
+        {"run", l_run},           {"submit", l_submit},   {"poll", l_poll},
+        {"resolve", l_resolve},   {"close", l_close},     {"dispatcher", l_dispatcher},
+        {"busy", l_busy},
+    };
+    for (const auto &[name, function] : functions) {
+        lua.push_function(function);
+        lua.set_field(-2, name);
+    }
+    lua.push_number(2);
+    lua.set_field(-2, "version");
     lua.push_value(-1);
     lua.set_field(LUA_GLOBALSINDEX, "wasm");
     return 1;
 }
-EXPORT int gmod13_close(lua_State *) {
+
+EXPORT int gmod13_close(lua_State *L) {
+    close_all();
+    gmwasm::shutdown();
     {
-        std::lock_guard lock(mutex);
-        stopping = true;
+        std::lock_guard lock(messages_mutex);
+        messages.clear();
     }
-    wake.notify_one();
-    if (worker.joinable())
-        worker.join();
-    requests.clear();
-    replies.clear();
-    stopping = false;
-    lua_api().unload();
+    if (dispatcher_ref >= 0)
+        LuaState(L).unref(dispatcher_ref);
+    dispatcher_ref = -2;
+    // The Lua API stays bound: finalizers running after this (`close` from `__gc`) must not call
+    // through null pointers, and lua_shared outlives the module anyway.
     return 0;
 }

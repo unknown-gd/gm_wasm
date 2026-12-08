@@ -7,10 +7,31 @@ endif()
 set(WAMR_ROOT_DIR "${wamr_SOURCE_DIR}")
 set(WAMR_BUILD_INTERP 1)
 set(WAMR_BUILD_FAST_INTERP 1)
+
+# Trusted `.aot` modules (wamrc output) run at near-native speed on every target, i386 included.
+set(WAMR_BUILD_AOT 1)
 set(WAMR_BUILD_BULK_MEMORY 1)
 set(WAMR_BUILD_REF_TYPES 1)
+set(WAMR_BUILD_TAIL_CALL 1)
+
+# The thread manager carries the suspend flags `wasm_runtime_terminate` needs to stop a running
+# call (deadlines, shutdown). Without it a guest loop can only be stopped by instruction metering.
+set(WAMR_BUILD_THREAD_MGR 1)
+
+# WASI is served by the core shim (no files, no environment), the same on every platform.
+set(WAMR_BUILD_LIBC_WASI 0)
+set(WAMR_BUILD_LIBC_BUILTIN 0)
+
+# Keep the host's signal handlers: GMod / srcds install their own.
 set(WAMR_DISABLE_HW_BOUND_CHECK 1)
-set(WAMR_BUILD_INSTRUCTION_METERING 1)
+
+# SIMD in the fast interpreter is implemented with SIMDe, which WAMR does not support on Windows.
+if(WIN32)
+    set(WAMR_BUILD_SIMD 0)
+else()
+    set(WAMR_BUILD_SIMD 1)
+    set(WAMR_BUILD_LIB_SIMDE 1)
+endif()
 
 include("${WAMR_ROOT_DIR}/build-scripts/runtime_lib.cmake")
 
@@ -18,8 +39,14 @@ include("${WAMR_ROOT_DIR}/build-scripts/runtime_lib.cmake")
 # memory.grow instruction. Exported memory can also grow through Dreamwork.
 set(loader "${IWASM_DIR}/interpreter/wasm_loader.c")
 file(READ "${loader}" loader_source)
+set(grow_check "if (!module->possible_memory_grow) {")
+string(FIND "${loader_source}" "${grow_check}" grow_check_at)
 
-string(REPLACE "if (!module->possible_memory_grow) {"
+if(grow_check_at EQUAL -1)
+    message(FATAL_ERROR "wasm_loader.c no longer contains '${grow_check}', update the exported memory patch")
+endif()
+
+string(REPLACE "${grow_check}"
     "if (!module->possible_memory_grow && !module->export_count) {"
     loader_source "${loader_source}")
 
@@ -30,6 +57,12 @@ list(APPEND WAMR_RUNTIME_LIB_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/host_memory_loa
 include_directories("${IWASM_DIR}/interpreter")
 add_library(wamr_vm STATIC ${WAMR_RUNTIME_LIB_SOURCE})
 target_include_directories(wamr_vm INTERFACE "${WAMR_ROOT_DIR}/core/iwasm/include")
+
+# What the core reports through `features()`.
+target_compile_definitions(wamr_vm INTERFACE
+    GM_WASM_AOT=${WAMR_BUILD_AOT}
+    GM_WASM_SIMD=${WAMR_BUILD_SIMD}
+    GM_WASM_TAIL_CALL=${WAMR_BUILD_TAIL_CALL})
 
 if(WIN32)
     # WAMR's Windows headers default to DLL annotations. Both GMod modules

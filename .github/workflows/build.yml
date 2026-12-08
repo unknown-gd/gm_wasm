@@ -7,7 +7,16 @@ on:
 permissions:
   contents: read
 jobs:
+  core-tests:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: sudo apt-get update && sudo apt-get install -y wabt ninja-build
+      - run: cmake -S . -B build/tests -G Ninja -DCMAKE_BUILD_TYPE=Release -DGM_WASM_TESTS=ON
+      - run: cmake --build build/tests --target wasm_core_tests --parallel
+      - run: ./build/tests/wasm_core_tests
   module:
+    needs: core-tests
     strategy:
       fail-fast: false
       matrix:
