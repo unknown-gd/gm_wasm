@@ -63,4 +63,5 @@ jobs:
         with:
           tag_name: build-${{ github.sha }}
           target_commitish: ${{ github.sha }}
+          generate_release_notes: true
           files: dist/*

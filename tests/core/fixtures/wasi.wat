@@ -1,0 +1,18 @@
+(module
+  (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "random_get" (func $random_get (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_open" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 64) "hello\n")
+  (func (export "hello") (result i32)
+    ;; iovec at 0: { ptr = 64, len = 6 }, nwritten at 16
+    (i32.store (i32.const 0) (i32.const 64))
+    (i32.store (i32.const 4) (i32.const 6))
+    (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 16)))
+  (func (export "random") (result i32)
+    (call $random_get (i32.const 128) (i32.const 16)))
+  (func (export "open") (result i32)
+    (call $path_open (i32.const 3) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)
+                     (i64.const 0) (i64.const 0) (i32.const 0) (i32.const 0)))
+  (func (export "quit") (call $proc_exit (i32.const 3))))

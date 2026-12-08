@@ -1,0 +1,12 @@
+(module
+  (memory (export "memory") 1 4)
+  (global (export "counter") (mut i64) (i64.const -1))
+  (func (export "add") (param i32 i32) (result i32)
+    local.get 0 local.get 1 i32.add)
+  (func (export "spin")
+    (loop br 0))
+  (func (export "pair") (result i32 f64)
+    i32.const 5 f64.const -0.5)
+  (func (export "echo64") (param i64) (result i64) local.get 0)
+  (func (export "echof") (param f64) (result f64) local.get 0)
+  (func (export "trap") unreachable))
