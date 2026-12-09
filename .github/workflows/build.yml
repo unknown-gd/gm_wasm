@@ -59,9 +59,14 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Short hash
+        id: rev
+        run: echo "short=${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
       - uses: softprops/action-gh-release@v3.0.5
         with:
-          tag_name: build-${{ github.sha }}
+          tag_name: ${{ steps.rev.outputs.short }}
           target_commitish: ${{ github.sha }}
+          name: ${{ steps.rev.outputs.short }}
+          make_latest: true
           generate_release_notes: true
           files: dist/*
