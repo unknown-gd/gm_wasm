@@ -1,0 +1,35 @@
+diff --git a/core/iwasm/compilation/aot_emit_control.c b/core/iwasm/compilation/aot_emit_control.c
+index 80e3795..74d61dd 100644
+--- a/core/iwasm/compilation/aot_emit_control.c
++++ b/core/iwasm/compilation/aot_emit_control.c
+@@ -881,14 +881,10 @@ check_suspend_flags(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
+     LLVMValueRef terminate_addr, terminate_flags, flag, offset, res;
+     LLVMBasicBlockRef terminate_block, non_terminate_block;
+     AOTFuncType *aot_func_type = func_ctx->aot_func->func_type;
+-    bool is_shared_memory =
+-        comp_ctx->comp_data->memories[0].flags & 0x02 ? true : false;
+ 
+-    /* Only need to check the suspend flags when memory is shared since
+-       shared memory must be enabled for multi-threading */
+-    if (!is_shared_memory) {
+-        return true;
+-    }
++    /* gm_wasm: always check the suspend flags when the thread manager is
++       enabled, so `wasm_runtime_terminate` (deadlines, close, shutdown)
++       stops AOT code of modules without shared memory too. */
+ 
+     /* Offset of suspend_flags */
+     offset = I32_FIVE;
+diff --git a/core/iwasm/interpreter/wasm_loader.c b/core/iwasm/interpreter/wasm_loader.c
+index 1d2ad4b..9eec88c 100644
+--- a/core/iwasm/interpreter/wasm_loader.c
++++ b/core/iwasm/interpreter/wasm_loader.c
+@@ -6510,7 +6510,7 @@ load_from_sections(WASMModule *module, WASMSection *sections,
+         }
+     }
+ 
+-    if (!module->possible_memory_grow) {
++    if (!module->possible_memory_grow && !module->export_count) {
+ #if WASM_ENABLE_SHRUNK_MEMORY != 0
+         if (aux_data_end_global && aux_heap_base_global
+             && aux_stack_top_global) {

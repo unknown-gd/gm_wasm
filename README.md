@@ -2,7 +2,7 @@
 
 Native `WebAssembly` backend for Garry’s Mod servers and clients ([WAMR](https://github.com/bytecodealliance/wasm-micro-runtime)), used by Dreamwork's `std.WebAssembly`.
 
-- **Runtime:** WAMR fast interpreter. AOT is disabled (see [AOT](#aot)).
+- **Runtime:** WAMR fast interpreter, plus trusted `.aot` modules on Linux (see [AOT](#aot)).
 - **Wasm features:** SIMD128 (not on Windows, where WAMR's SIMDe backend is unsupported), tail calls, bulk memory, reference types and multi-value.
 - **WASI preview 1:** a sandboxed shim. It has no files and no environment; stdout and stderr are forwarded to Lua, clocks and random are real, and unknown calls return `ENOSYS`.
 - **Synchronous calls:** they run on the calling thread under a deadline, with no frame of latency.
@@ -23,13 +23,20 @@ cmake --build --preset linux64
 
 ### AOT
 
-AOT is **disabled** (`features().aot` is `false`). `-DGM_WASM_AOT=ON` re-enables the loader on Linux for experiments, but it is not safe to ship:
+Linux builds accept precompiled `.aot` modules (`GM_WASM_AOT`, on by default there, `features().aot`). An instance loads one only with `allow_aot`. AOT code ran 15 to 20 times faster than the interpreter.
 
-- Stock `wamrc` emits the terminate checks only for modules with shared memory, which this runtime doesn't support. AOT code ignores deadlines, and `close` or shutdown waits forever on a runaway loop. The `aot_deadline_and_terminate_stop_a_running_loop` test hangs for this reason.
-- `.aot` files are native code, and the runtime can't verify how they were compiled. Without `wamrc --bounds-checks=1`, out-of-bounds accesses corrupt the game process instead of trapping.
-- WAMR's AOT loader doesn't compile under MSVC with the DLL runtime (C2099), so Windows can't enable it.
+Compile modules with the flake's `wamrc` (`nix build .#wamrc`) and these flags:
 
-With `-DGM_WASM_AOT=ON -DGM_WASM_TESTS=ON` and a `wamrc` matching the pinned WAMR (2.4.6, `nixpkgs#wamrc`) on `PATH`, the tests also build `.aot` fixtures.
+```sh
+wamrc --target=x86_64 --opt-level=3 --bounds-checks=1 --stack-bounds-checks=1 --enable-multi-thread -o module.aot module.wasm
+```
+
+- **Use the patched `wamrc`.** Stock `wamrc` emits the terminate checks only for modules with shared memory, which this runtime doesn't support, so its code ignores deadlines and `close` or shutdown waits forever on a runaway loop. `patches/wamrc-host.patch` emits them for every module (`--enable-multi-thread`), and lets exported memory grow from the host like the runtime's loader does. The flake builds it from the pinned WAMR, because AOT code depends on the runtime's exact version.
+- **Load trusted files only.** `.aot` files are native code, and the runtime can't verify how they were compiled. Without `--bounds-checks=1`, out-of-bounds accesses corrupt the game process instead of trapping. Without `--stack-bounds-checks=1`, runaway recursion overflows the native stack.
+- **One file per architecture.** Use `--target=i386` for `linux32`. Mismatched files fail to load.
+- **No Windows.** WAMR's AOT loader doesn't compile under MSVC with the DLL runtime (C2099).
+
+With `-DGM_WASM_TESTS=ON` and that `wamrc` on `PATH`, the tests also build `.aot` fixtures. They check deadlines, `terminate`, out-of-bounds and stack overflow traps.
 
 ### Tests
 

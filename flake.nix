@@ -66,12 +66,26 @@
           '';
         };
 
+      # AOT compiler for trusted `.aot` modules, built from the runtime's pinned WAMR (the AOT
+      # code hard-codes exec_env offsets and the format version) with patches/wamrc-host.patch:
+      # terminate checks without shared memory, and exported memory may grow from the host.
+      wamrc = pkgs.wamrc.overrideAttrs (old: {
+        version = "2.4.6-gm_wasm";
+        src = pkgs.fetchzip {
+          name = "wamr-0fa421193212b3fb45c7f59ec53662cc2851fcc7";
+          url = "https://codeload.github.com/bytecodealliance/wasm-micro-runtime/tar.gz/0fa421193212b3fb45c7f59ec53662cc2851fcc7";
+          extension = "tar.gz";
+          hash = "sha256-Lsa7P8QQVWB08UFIidPIsmaXZOtnDxE3C2MzW73Rwtg=";
+        };
+        patches = (old.patches or [ ]) ++ [ ./patches/wamrc-host.patch ];
+      });
+
       linux64 = module pkgs "linux64" "linux64";
       linux32 = module pkgs.pkgsi686Linux "linux32" "linux";
     in
     {
       packages.${system} = {
-        inherit linux64 linux32;
+        inherit linux64 linux32 wamrc;
         default = pkgs.symlinkJoin {
           name = "gmsv_wasm";
           paths = [

@@ -49,7 +49,14 @@ FetchContent_Declare(simde
 
 FetchContent_MakeAvailable(wamr json)
 
-option(GM_WASM_AOT "Accept trusted .aot modules (Linux only, cannot be interrupted, see src/engine)" OFF)
+# Trusted `.aot` modules (Linux only): compile them with the flake's patched `wamrc`, see README.
+if(WIN32)
+    set(aot_default OFF)
+else()
+    set(aot_default ON)
+endif()
+
+option(GM_WASM_AOT "Accept trusted .aot modules from the patched wamrc (Linux only, see README)" ${aot_default})
 add_subdirectory(src/engine)
 
 option(GM_WASM_TESTS "Build the Lua-free core tests (needs wat2wasm)" OFF)
@@ -105,7 +112,7 @@ if(GM_WASM_TESTS)
             set(out "${CMAKE_CURRENT_BINARY_DIR}/fixtures/${stem}.aot")
 
             add_custom_command(OUTPUT "${out}"
-                COMMAND "${WAMRC}" ${aot_target} --bounds-checks=1 --enable-multi-thread -o "${out}" "${wasm}"
+                COMMAND "${WAMRC}" ${aot_target} --bounds-checks=1 --stack-bounds-checks=1 --enable-multi-thread -o "${out}" "${wasm}"
                 DEPENDS "${wasm}")
 
             list(APPEND fixture_outputs "${out}")

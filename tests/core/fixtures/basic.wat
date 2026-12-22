@@ -5,6 +5,8 @@
     local.get 0 local.get 1 i32.add)
   (func (export "spin")
     (loop br 0))
+  (func $recurse (export "recurse") (param i32) (result i32)
+    local.get 0 i32.const 1 i32.add call $recurse)
   (func (export "pair") (result i32 f64)
     i32.const 5 f64.const -0.5)
   (func (export "echo64") (param i64) (result i64) local.get 0)

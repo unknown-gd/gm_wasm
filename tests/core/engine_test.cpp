@@ -247,8 +247,20 @@ TEST(aot_out_of_bounds_access_traps_instead_of_crashing) {
     CHECK(call1(*instance, "add", {Value::i32(1), Value::i32(2)}).of.i32 == 3);
 }
 
+// Native frames: --stack-bounds-checks=1 must trap before the thread's stack overflows.
+TEST(aot_runaway_recursion_traps_instead_of_crashing) {
+    auto instance = load_aot("basic");
+    std::vector<Value> out;
+    std::string error;
+
+    CHECK(!instance->call(
+        instance->function("recurse"), {Value::i32(0)}, out, Instance::no_deadline, error));
+    CHECK_MSG(error.find("stack overflow") != std::string::npos, error);
+    CHECK(call1(*instance, "add", {Value::i32(1), Value::i32(2)}).of.i32 == 3);
+}
+
 // Red with stock wamrc: it emits the suspend-flag checks only for shared memory, so this hangs.
-// The reason AOT is off by default (GM_WASM_AOT).
+// patches/wamrc-host.patch (flake output `wamrc`) emits them for every module.
 TEST(aot_deadline_and_terminate_stop_a_running_loop) {
     auto instance = load_aot("basic");
     std::vector<Value> out;
