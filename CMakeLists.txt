@@ -107,7 +107,7 @@ if(GM_WASM_TESTS)
             set(aot_target --target=x86_64)
         endif()
 
-        foreach(stem basic imports)
+        foreach(stem basic imports wasi)
             set(wasm "${CMAKE_CURRENT_BINARY_DIR}/fixtures/${stem}.wasm")
             set(out "${CMAKE_CURRENT_BINARY_DIR}/fixtures/${stem}.aot")
 

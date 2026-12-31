@@ -127,15 +127,16 @@ TEST(unbound_imports_fail_to_load_with_their_name) {
     CHECK_MSG(error == "missing host import env.scale", error);
 }
 
-TEST(wasi_shim_writes_output_fills_random_and_denies_files) {
+static void check_wasi_shim(const std::string &extension) {
     std::string printed, error;
     Options options;
 
+    options.allow_aot = extension == ".aot";
     options.output = [&](int fd, std::string_view text) {
         printed += std::to_string(fd) + ":" + std::string(text);
     };
 
-    auto instance = Instance::load(fixture("wasi"), {}, options, error);
+    auto instance = Instance::load(fixture("wasi", extension.c_str()), {}, options, error);
 
     CHECK_MSG(instance, error);
     CHECK(call1(*instance, "hello", {}).of.i32 == 0);
@@ -151,6 +152,10 @@ TEST(wasi_shim_writes_output_fills_random_and_denies_files) {
 
     CHECK(!instance->call(instance->function("quit"), {}, out, Instance::no_deadline, error));
     CHECK_MSG(error == "exit(3)", error);
+}
+
+TEST(wasi_shim_writes_output_fills_random_and_denies_files) {
+    check_wasi_shim(".wasm");
 }
 
 TEST(simd_and_tail_calls_run) {
@@ -233,6 +238,11 @@ TEST(aot_module_runs_values_imports_and_memory) {
     };
     auto imports = load_aot("imports", resolver);
     CHECK(call1(*imports, "apply", {Value::i32(3), Value::f64(1.5)}).of.f64 == 4.5);
+}
+
+// wamrc knows the WASI functions of its own libc: calling them directly instead of through the runtime crashes.
+TEST(aot_module_calls_the_wasi_shim) {
+    check_wasi_shim(".aot");
 }
 
 TEST(aot_out_of_bounds_access_traps_instead_of_crashing) {

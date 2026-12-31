@@ -33,3 +33,18 @@ index 1d2ad4b..9eec88c 100644
  #if WASM_ENABLE_SHRUNK_MEMORY != 0
          if (aux_data_end_global && aux_heap_base_global
              && aux_stack_top_global) {
+diff --git a/core/iwasm/compilation/aot_emit_function.c b/core/iwasm/compilation/aot_emit_function.c
+--- a/core/iwasm/compilation/aot_emit_function.c	2026-12-31 11:08:17.365590540 +0400
++++ b/core/iwasm/compilation/aot_emit_function.c	2026-12-31 11:08:17.381881304 +0400
+@@ -1429,7 +1429,10 @@
+     /* Get function type */
+     if (func_idx < import_func_count) {
+         func_type = import_funcs[func_idx].func_type;
+-        signature = import_funcs[func_idx].signature;
++        /* gm_wasm: it registers every import as a raw native, also WASI. With
++           the signature of its own libc wamrc calls them directly, with other
++           arguments and no attachment: always go through the runtime. */
++        signature = NULL;
+     }
+     else {
+         func_type =
